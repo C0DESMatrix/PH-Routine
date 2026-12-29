@@ -10,9 +10,10 @@ private func clock(_ d:Date)->String {
 }
 @MainActor final class Roster:ObservableObject {
     static let shared=Roster()
-    @Published var shifts:[Shift]
+    @Published var shifts:[Shift] { didSet { Deadlines.schedule(shifts) } }
     private init(){
         shifts=(try? JSONDecoder().decode([Shift].self,from:UserDefaults.standard.data(forKey:"roster") ?? Data())) ?? []
+        Deadlines.schedule(shifts)
     }
 }
 private struct Session:Codable {
@@ -318,6 +319,7 @@ private enum OpeningPlan {
 }
 private struct OpenProgress:Codable {
     var times=[Date]()
+    var prepFinished:Date?
     var safe:Date?
     var truck:Bool
     var included=Set<String>()
@@ -348,6 +350,9 @@ private struct OpenDay:View {
     let weekday:Int
     @State private var p:OpenProgress
     @State private var warning=""
+    @State private var proofCamera=false
+    @State private var preview:UIImage?
+    @State private var proofIndex=0
     @State private var manual=false
     @State private var confirmReset=false
     @State private var departure:Date
@@ -361,10 +366,11 @@ private struct OpenDay:View {
         weekday=w
         let saved=try? JSONDecoder().decode(OpenProgress.self,from:UserDefaults.standard.data(forKey:name) ?? Data())
         _p=State(initialValue:saved ?? OpenProgress(truck:OpeningPlan.isTruck(w)))
-        _departure=State(initialValue:saved?.dismissal ?? OpeningPlan.eastern.date(bySettingHour:12,minute:0,second:0,of:day)!)
+        _departure=State(initialValue:saved?.dismissal ?? OpeningPlan.eastern.date(bySettingHour:14,minute:0,second:0,of:day)!)
     }
     func save(){
         UserDefaults.standard.set(try? JSONEncoder().encode(p),forKey:key)
+        Deadlines.update(day,p)
     }
     var body:some View {
         ScrollView {
@@ -380,6 +386,13 @@ private struct OpenDay:View {
                     }.card()
                 } else { Text("Manual opening").foregroundStyle(.secondary) }
                 if shift != nil || manual || !p.times.isEmpty {
+                    deadlinePanel.task {
+                        ProofFiles.removeOld()
+                        let center=UNUserNotificationCenter.current()
+                        let ok=try? await center.requestAuthorization(options:[.alert,.sound])
+                        if ok==true { Deadlines.schedule(Roster.shared.shifts); Deadlines.update(day,p) }
+                        else {warning="Enable notifications in Settings for deadline alerts."}
+                    }
                     if let target=p.safe { safePanel(target) }
                     if !warning.isEmpty { Text(warning).foregroundStyle(.orange) }
                     route
@@ -395,14 +408,54 @@ private struct OpenDay:View {
                 }
             }.frame(maxWidth:.infinity,alignment:.leading).padding(20)
         }.background(ink)
-        .confirmationDialog("Clear today’s checklist, cancel the safe alert and reset John’s assignments?",isPresented:$confirmReset,titleVisibility:.visible){
+        .fullScreenCover(isPresented:$proofCamera){
+            Camera { photo in
+                proofCamera=false
+                if let photo { finish(proofIndex,photo:photo) }
+            }.ignoresSafeArea()
+        }
+        .sheet(isPresented:Binding(get:{preview != nil},set:{if !$0 {preview=nil}})){
+            if let preview {
+                VStack {
+                    Image(uiImage:preview).resizable().scaledToFit()
+                    Button("Done"){self.preview=nil}.padding()
+                }
+            }
+        }
+        .confirmationDialog("Delete today’s opening photos and reset the opening, timer and assignments?",isPresented:$confirmReset,titleVisibility:.visible){
             Button("Reset opening",role:.destructive){
+                do {try ProofFiles.erase(day)} catch {warning="Unable to delete photos. Reset canceled.";return}
                 let center=UNUserNotificationCenter.current()
                 center.removePendingNotificationRequests(withIdentifiers:[key])
                 center.removeDeliveredNotifications(withIdentifiers:[key])
                 p=OpenProgress(truck:OpeningPlan.isTruck(weekday))
                 warning=""
                 save()
+            }
+        }
+    }
+    var deadlinePanel:some View {
+        TimelineView(.periodic(from:.now,by:10)){ tick in
+            VStack(alignment:.leading,spacing:12){
+                deadlineRow("Opening",Deadlines.limit(day,false),p.times.count>=8,p.times.last,tick.date)
+                if OpeningPlan.available(weekday){
+                    Divider()
+                    deadlineRow("John’s prep",Deadlines.limit(day,true),p.assigned && p.completed.count==p.prep.count,p.prepFinished,tick.date)
+                }
+                Text("Eastern time • Optional extras excluded").font(.caption).foregroundStyle(.secondary)
+            }.card()
+        }
+    }
+    func deadlineRow(_ title:String,_ due:Date,_ done:Bool,_ stamp:Date?,_ now:Date)->some View {
+        let late=done ? (stamp ?? due)>due : now>due
+        let status=done ? (stamp==nil ? "Done":(late ? "Finished late":"On time")):(late ? "Overdue":"Due")
+        return HStack {
+            Text(title).font(.headline)
+            Spacer()
+            VStack(alignment:.trailing){
+                Text(due,style:.time).bold()
+                Text(status).font(.caption).foregroundStyle(late ? Color.orange:mint)
+                if done, let stamp { Text(stamp,style:.time).font(.caption2) }
             }
         }
     }
@@ -432,16 +485,47 @@ private struct OpenDay:View {
                     Image(systemName:done ? "checkmark.circle.fill":(active ? "circle":"lock.fill")).frame(width:24)
                     Text(OpeningPlan.route[i])
                     Spacer()
-                    if done { Text(p.times[i],style:.time).font(.caption) }
+                    if done {
+                        if requiresPhoto(i),FileManager.default.fileExists(atPath:ProofFiles.url(day,i).path){
+                            Button { preview=UIImage(contentsOfFile:ProofFiles.url(day,i).path) } label:{
+                                Image(systemName:"photo").frame(width:44,height:44)
+                            }.accessibilityLabel("View proof for "+OpeningPlan.route[i])
+                        }
+                        Text(p.times[i],style:.time).font(.caption)
+                    }
                 }.foregroundStyle(done ? mint:(active ? Color.white:Color.gray))
                 if active {
-                    Button(i==1 ? "Done • Start 10 minutes":"Mark complete"){finish(i)}.buttonStyle(Primary())
+                    if requiresPhoto(i) {
+                        Text("Photograph only the completed task. Keep people and private details out of frame.").font(.caption).foregroundStyle(.secondary)
+                        Button { takeProof(i) } label:{
+                            Label("Take completion photo",systemImage:"camera.fill")
+                        }.buttonStyle(Primary())
+                    } else {
+                        Button(i==1 ? "Done • Start 10 minutes":"Mark complete"){finish(i)}.buttonStyle(Primary())
+                    }
                 }
             }
         }.card()
     }
-    func finish(_ index:Int){
-        guard index==p.times.count else{return}
+    func requiresPhoto(_ i:Int)->Bool { (5...7).contains(i) }
+    func takeProof(_ i:Int){
+        Task { @MainActor in
+            guard UIImagePickerController.isSourceTypeAvailable(.camera),
+                  await AVCaptureDevice.requestAccess(for:.video) else {
+                warning="Camera required. Allow Camera in iPhone Settings → PH Routine."
+                return
+            }
+            proofIndex=i
+            proofCamera=true
+        }
+    }
+    func finish(_ index:Int,photo:UIImage?=nil){
+        guard index==p.times.count,OpeningPlan.route.indices.contains(index) else{return}
+        if requiresPhoto(index){
+            guard let data=photo?.jpegData(compressionQuality:0.78) else {warning="No photo saved. Try again.";return}
+            do {try ProofFiles.write(data,day,index)}
+            catch {warning="Photo could not be saved. Check storage and retry.";return}
+        }
         let now=Date()
         p.times.append(now)
         if index==1 {
@@ -489,6 +573,7 @@ private struct OpenDay:View {
                     let done=p.completed.contains(task)
                     Button {
                         if done {p.completed.remove(task)} else {p.completed.insert(task)}
+                        p.prepFinished=p.completed.count==p.prep.count ? Date():nil
                         save()
                     } label:{
                         Label(task,systemImage:done ? "checkmark.circle.fill":"circle")
@@ -642,6 +727,10 @@ private struct ShiftBoard:View {
     let tasks:[String]
     @State private var records:[TaskRecord]
     @State private var undo=false
+    @State private var manualEnd:Date?
+    @State private var draftEnd:Date
+    @State private var alertNote=""
+    var midEnd:Date? {shift?.end ?? manualEnd}
     init(kind:Kind,shift:Shift?,day:Date,key:String){
         self.kind=kind
         self.shift=shift
@@ -649,6 +738,9 @@ private struct ShiftBoard:View {
         self.key=key
         tasks=kind == .mid ? WorkLists.mid:WorkLists.close
         let saved=try? JSONDecoder().decode([TaskRecord].self,from:UserDefaults.standard.data(forKey:key) ?? Data())
+        let end=UserDefaults.standard.object(forKey:key+".end") as? Date
+        _manualEnd=State(initialValue:end)
+        _draftEnd=State(initialValue:end ?? OpeningPlan.eastern.date(bySettingHour:17,minute:0,second:0,of:day)!)
         _records=State(initialValue:Array((saved ?? []).prefix(tasks.count)))
     }
     var body:some View {
@@ -664,15 +756,16 @@ private struct ShiftBoard:View {
                         if !OpeningPlan.eastern.isDate(shift.start,inSameDayAs:shift.end){Text("next day")}
                     }.font(.subheadline).foregroundStyle(mint)
                 } else {Text("Manual shift").foregroundStyle(.secondary)}
+                if kind == .mid { midPanel }
                 let index=records.count
                 VStack(alignment:.leading,spacing:14){
                     ProgressView(value:Double(index),total:Double(tasks.count)).tint(mint)
                     if index<tasks.count {
                         Text("TASK \(index+1) OF \(tasks.count)").font(.caption.bold()).foregroundStyle(mint)
                         Text(tasks[index]).font(.title2.bold())
-                        Button("Mark complete"){advance(index,false)}.buttonStyle(Primary())
+                        Button("Mark complete"){advance(index,false)}.buttonStyle(Primary()).disabled(kind == .mid && midEnd==nil)
                         if kind == .mid && index==tasks.count-1 {
-                            Button("Not applicable"){advance(index,true)}.frame(maxWidth:.infinity,minHeight:44)
+                            Button("Not applicable"){advance(index,true)}.disabled(midEnd==nil).frame(maxWidth:.infinity,minHeight:44)
                         }
                     } else {
                         Label("Checklist complete",systemImage:"checkmark.circle.fill").font(.title2.bold()).foregroundStyle(mint)
@@ -706,5 +799,165 @@ private struct ShiftBoard:View {
         records.append(TaskRecord(date:Date(),skipped:skip))
         save()
     }
-    func save(){UserDefaults.standard.set(try? JSONEncoder().encode(records),forKey:key)}
+    func save(){
+        UserDefaults.standard.set(try? JSONEncoder().encode(records),forKey:key)
+        refreshMid()
+    }
+    func refreshMid(){
+        if kind == .mid,let end=midEnd {
+            MidDeadline.update(key,end,records.count)
+        }
+    }
+    var midPanel:some View {
+        VStack(alignment:.leading,spacing:10){
+            if shift == nil {
+                DatePicker("Shift ends",selection:$draftEnd,in:day...day.addingTimeInterval(36*3600),displayedComponents:[.date,.hourAndMinute])
+                if manualEnd != draftEnd {
+                    Button("Save end time"){
+                        let c=OpeningPlan.eastern
+                        let end=c.dateInterval(of:.minute,for:draftEnd)?.start ?? draftEnd
+                        draftEnd=end
+                        manualEnd=end
+                        UserDefaults.standard.set(end,forKey:key+".end")
+                        MidDeadline.update(key,end,records.count)
+                    }
+                }
+            }
+            if let end=midEnd {
+                let due=MidDeadline.due(end)
+                TimelineView(.periodic(from:.now,by:5)){ tick in
+                    let complete=records.count==tasks.count
+                    let last=records.last(where:{!$0.skipped})?.date ?? tick.date
+                    let late=(complete ? last:tick.date)>due
+                    HStack {
+                        VStack(alignment:.leading){
+                            Text("CHECKLIST DUE").font(.caption.bold())
+                            Text(due,format:.dateTime.weekday(.abbreviated).hour().minute()).font(.title3.bold())
+                        }
+                        Spacer()
+                        Text(complete ? (late ? "Finished late":"On time") : (late ? "Overdue":"Pending"))
+                            .foregroundStyle(late ? Color.orange:mint)
+                    }
+                }
+                Text("One hour before shift end • No photos").font(.caption).foregroundStyle(.secondary)
+            } else {Text("Save the end time to set the deadline.").font(.footnote)}
+            if !alertNote.isEmpty {Text(alertNote).foregroundStyle(.orange).font(.footnote)}
+        }.card().task {
+            let center=UNUserNotificationCenter.current()
+            let ok=try? await center.requestAuthorization(options:[.alert,.sound])
+            if ok==true {
+                MidDeadline.refresh(Roster.shared.shifts)
+                refreshMid()
+                alertNote=""
+            } else {alertNote="Enable notifications for deadline alerts."}
+        }
+    }
+}
+
+private enum ProofFiles {
+    static var root:URL {URL.applicationSupportDirectory.appendingPathComponent("OpeningProof",isDirectory:true)}
+    static func folder(_ day:Date)->URL {root.appendingPathComponent(String(Int(day.timeIntervalSince1970)),isDirectory:true)}
+    static func url(_ day:Date,_ i:Int)->URL {folder(day).appendingPathComponent("task-\(i).jpg")}
+    static func write(_ bytes:Data,_ day:Date,_ i:Int)throws{
+        var dir=folder(day)
+        try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:true)
+        var values=URLResourceValues()
+        values.isExcludedFromBackup=true
+        try dir.setResourceValues(values)
+        try bytes.write(to:url(day,i),options:[.atomic,.completeFileProtection])
+    }
+    static func erase(_ day:Date)throws{
+        if FileManager.default.fileExists(atPath:folder(day).path){try FileManager.default.removeItem(at:folder(day))}
+    }
+    static func removeOld(){
+        let cal=OpeningPlan.eastern
+        guard let cutoff=cal.date(byAdding:.day,value:-7,to:cal.startOfDay(for:Date())),
+              let dirs=try? FileManager.default.contentsOfDirectory(at:root,includingPropertiesForKeys:nil) else{return}
+        for dir in dirs {
+            if let t=Double(dir.lastPathComponent), t<=cutoff.timeIntervalSince1970 {try? FileManager.default.removeItem(at:dir)}
+        }
+    }
+}
+private enum Deadlines {
+    static func limit(_ day:Date,_ john:Bool)->Date {
+        OpeningPlan.eastern.date(bySettingHour:john ? 14:10,minute:john ? 0:30,second:0,of:day)!
+    }
+    static func schedule(_ shifts:[Shift]){
+        MidDeadline.refresh(shifts)
+        ProofFiles.removeOld()
+        let c=OpeningPlan.eastern
+        let today=c.startOfDay(for:Date())
+        let days=Set(shifts.filter{$0.kind == .open && $0.start>=today}.map{c.startOfDay(for:$0.start)})
+        let prefs=UserDefaults.standard
+        let old=prefs.array(forKey:"deadlineDays") as? [Date] ?? []
+        for d in old where !days.contains(d) {
+            let key="opening-"+String(Int(d.timeIntervalSince1970))
+            if d==today,let data=prefs.data(forKey:key),let saved=try? JSONDecoder().decode(OpenProgress.self,from:data),!saved.times.isEmpty {continue}
+            UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers:[key+"-prep",key+"-route"])
+        }
+        prefs.set(Array(days),forKey:"deadlineDays")
+        for d in days {
+            let key="opening-"+String(Int(d.timeIntervalSince1970))
+            let saved=try? JSONDecoder().decode(OpenProgress.self,from:prefs.data(forKey:key) ?? Data())
+            update(d,saved ?? OpenProgress(truck:OpeningPlan.isTruck(c.component(.weekday,from:d))))
+        }
+    }
+    static func update(_ day:Date,_ p:OpenProgress){
+        let center=UNUserNotificationCenter.current()
+        let c=OpeningPlan.eastern
+        let key="opening-"+String(Int(day.timeIntervalSince1970))
+        for john in [false,true] {
+            let id=key+(john ? "-prep":"-route")
+            let done=john ? (!OpeningPlan.available(c.component(.weekday,from:day)) || (p.assigned && p.completed.count==p.prep.count)) : p.times.count>=OpeningPlan.route.count
+            if done {
+                center.removePendingNotificationRequests(withIdentifiers:[id])
+                center.removeDeliveredNotifications(withIdentifiers:[id])
+                continue
+            }
+            let due=limit(day,john)
+            guard due>Date() else{continue}
+            let content=UNMutableNotificationContent()
+            content.title=john ? "John’s prep is due":"Opening checklist is due"
+            content.body=john ? "Check the assigned prep list.":"Review unfinished opening tasks."
+            content.sound = .default
+            let components=c.dateComponents([.calendar,.timeZone,.year,.month,.day,.hour,.minute,.second],from:due)
+            let trigger=UNCalendarNotificationTrigger(dateMatching:components,repeats:false)
+            center.add(UNNotificationRequest(identifier:id,content:content,trigger:trigger),withCompletionHandler:nil)
+        }
+    }
+}
+
+private enum MidDeadline {
+    static func due(_ end:Date)->Date { end.addingTimeInterval(-3600) }
+    static func refresh(_ shifts:[Shift]){
+        let prefs=UserDefaults.standard
+        let previous=prefs.stringArray(forKey:"midAlertKeys") ?? []
+        var keys=[String]()
+        for s in shifts where s.kind == .mid && s.end>Date() {
+            let d=OpeningPlan.eastern.startOfDay(for:s.start)
+            let k="tasks-"+Kind.mid.rawValue+"-"+String(Int(d.timeIntervalSince1970))+"-"+s.id
+            keys.append(k)
+            let saved=try? JSONDecoder().decode([TaskRecord].self,from:prefs.data(forKey:k) ?? Data())
+            update(k,s.end,saved?.count ?? 0)
+        }
+        let stale=previous.filter{!keys.contains($0)}.map{"midDue-"+$0}
+        if !stale.isEmpty {UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers:stale)}
+        prefs.set(keys,forKey:"midAlertKeys")
+    }
+    static func update(_ key:String,_ end:Date,_ count:Int){
+        let id="midDue-"+key
+        let center=UNUserNotificationCenter.current()
+        let deadline=due(end)
+        if count>=WorkLists.mid.count || deadline<=Date() {
+            center.removePendingNotificationRequests(withIdentifiers:[id])
+            if count>=WorkLists.mid.count {center.removeDeliveredNotifications(withIdentifiers:[id])}
+            return
+        }
+        let content=UNMutableNotificationContent()
+        content.title="Mid-Shift checklist due"
+        content.body="One hour left in your shift. Review unfinished tasks."
+        content.sound = .default
+        let trigger=UNTimeIntervalNotificationTrigger(timeInterval:max(1,deadline.timeIntervalSinceNow),repeats:false)
+        center.add(UNNotificationRequest(identifier:id,content:content,trigger:trigger),withCompletionHandler:nil)
+    }
 }
