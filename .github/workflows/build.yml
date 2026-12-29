@@ -1,0 +1,56 @@
+name: PH Routine
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Test Shift Classification
+        run: |
+          cp Checks.txt main.swift
+          xcrun swiftc Rules.swift main.swift -o /tmp/check
+          /tmp/check
+
+      - name: Install XcodeGen
+        run: |
+          brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
+
+      - name: Prepare Application Files
+        run: |
+          mkdir -p Sources/Assets.xcassets/AppIcon.appiconset
+          cp Rules.swift Sync.swift Routine.swift Sources/
+          echo '{"info":{"author":"xcode","version":1}}' > Sources/Assets.xcassets/Contents.json
+          cp Icon.png Sources/Assets.xcassets/AppIcon.appiconset/
+          echo '{"images":[{"idiom":"universal","platform":"ios","size":"1024x1024","filename":"Icon.png"}],"info":{"author":"xcode","version":1}}' > Sources/Assets.xcassets/AppIcon.appiconset/Contents.json
+
+      - name: Generate Xcode Project
+        run: xcodegen generate
+
+      - name: Compile PH Routine
+        run: |
+          xcodebuild -project PHRoutine.xcodeproj \
+          -target PHRoutine \
+          -configuration Release \
+          -sdk iphoneos \
+          CODE_SIGNING_ALLOWED=NO \
+          CONFIGURATION_BUILD_DIR="$PWD/Payload" build
+
+      - name: Package IPA
+        run: zip -qry PHRoutine.ipa Payload/PHRoutine.app
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: PH-Routine
+          path: PHRoutine.ipa
+          if-no-files-found: error
