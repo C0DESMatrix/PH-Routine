@@ -1,0 +1,9 @@
+import Foundation
+let f=ISO8601DateFormatter()
+for (a,b,want) in [
+ ("08:00","16:00",Kind.open),("08:00","17:00",.open),("16:00","00:15",.close),("17:00","00:15",.close),("16:00","00:30",.mid),("09:00","16:00",.mid),("12:00","20:00",.mid),("08:00","16:30",.mid)] {
+ let start=f.date(from:"2026-12-29T"+a+":00-05:00")!
+ let end=f.date(from:(b<a ? "2026-12-30T":"2026-12-29T")+b+":00-05:00")!
+ precondition(Kind.classify(start,end)==want)
+}
+print("Eight classification tests passed")
